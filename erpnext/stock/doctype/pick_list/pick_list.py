@@ -22,10 +22,6 @@ from erpnext.stock.doctype.packed_item.packed_item import (
 	get_product_bundle_items_by_name,
 	pop_order_packed_item,
 )
-from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
-	get_auto_batch_nos,
-	get_reserved_serial_nos_for_sre,
-)
 from erpnext.stock.doctype.serial_no.serial_no import get_serial_nos
 from erpnext.stock.get_item_details import get_company_total_stock, get_conversion_factor
 from erpnext.stock.serial_batch_bundle import (
@@ -33,6 +29,8 @@ from erpnext.stock.serial_batch_bundle import (
 	get_batches_from_bundle,
 	get_serial_batch_list_from_item,
 )
+from erpnext.stock.serial_batch_bundle.availability.batches import get_auto_batch_nos
+from erpnext.stock.serial_batch_bundle.availability.reservations import get_reserved_serial_nos_for_sre
 from erpnext.stock.serial_batch_identity import SerialBatchIdentity
 from erpnext.utilities.transaction_base import TransactionBase
 
@@ -210,9 +208,7 @@ class PickList(TransactionBase):
 		return flt(row.stock_qty)
 
 	def validate_batch_stock_qty(self, picked_qty):
-		from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
-			get_batch_qty_for_stock,
-		)
+		from erpnext.stock.serial_batch_bundle.availability.batches import get_batch_qty_for_stock
 
 		if not picked_qty:
 			return
@@ -637,7 +633,7 @@ class PickList(TransactionBase):
 		if total_transferred <= 0:
 			return None
 
-		if total_transferred >= total_picked:
+		if all(flt(row.transferred_qty) >= flt(row.picked_qty) for row in self.locations):
 			return "Completed"
 
 		return "Partially Transferred"
@@ -1359,14 +1355,9 @@ def get_delivered_sales_order_item_query(pi_item):
 
 
 def get_holding_qty_case(pi_item):
-	return (
-		Case()
-		.when(
-			(pi_item.picked_qty > 0) & (pi_item.docstatus == 1),
-			pi_item.picked_qty - pi_item.delivered_qty,
-		)
-		.else_(pi_item.stock_qty)
-	)
+	pending_qty = pi_item.picked_qty - pi_item.delivered_qty - pi_item.transferred_qty
+	is_picked = (pi_item.picked_qty > 0) & (pi_item.docstatus == 1)
+	return Case().when(is_picked & (pending_qty > 0), pending_qty).when(is_picked, 0).else_(pi_item.stock_qty)
 
 
 def get_pick_list_holders(item_codes, warehouses=None, exclude_pick_list=None):
@@ -1780,6 +1771,8 @@ def filter_locations_by_picked_materials(locations, picked_item_details) -> list
 				row.serial_nos = [
 					serial_no for serial_no in row.serial_nos if serial_no not in picked_serial_nos
 				]
+				# a partly moved pick list row can still list more serial nos than it holds
+				row.qty = min(row.qty, len(row.serial_nos))
 
 		if flt(row.qty, precision) > 0:
 			filterd_locations.append(row)
